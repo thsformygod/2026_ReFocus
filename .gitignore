@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+work/
+*.npy
+*.mrc
+*.tif
+*.tiff
+*.jsonl
+.DS_Store
