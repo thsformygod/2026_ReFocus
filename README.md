@@ -2,8 +2,7 @@
 
 Public code for **ReFocus**, the peak-band spectral-energy motion-correction method described in:
 
-> S. Zheng, Q. Sun, "Moving the CTF into the search: peak-band spectral energy as the
-> objective for cryo-EM motion correction", *Journal of Structural Biology* (2026).
+> S. Zheng, Q. Sun, "ReFocus moves the CTF into the search for cryo-EM motion correction", *manuscript submitted to Ultramicroscopy* (2026).
 
 **Release `v1.0.0` is the final configuration used for the paper.** Its authoritative
 implementation is the 14-file `p23v10_f25` source archive in [`final/`](final/), together
