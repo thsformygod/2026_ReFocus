@@ -1,0 +1,10 @@
+# Preserve the authoritative final sources and their checksum list byte-for-byte.
+/final/* -text
+
+# Release-authored text files use LF line endings.
+/.gitattributes text eol=lf
+/README.md text eol=lf
+/requirements.txt text eol=lf
+/scripts/* text eol=lf
+/docs/SOURCE_PROVENANCE.md text eol=lf
+/docs/RELEASE_NOTES_v1.0.0.md text eol=lf
