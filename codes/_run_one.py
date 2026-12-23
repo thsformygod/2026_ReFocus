@@ -15,7 +15,7 @@ import os, sys, json, time, argparse, subprocess
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _cfg
 
-PY = "/home/software/anaconda3/bin/python"
+PY = r"C:\Python311\python.exe"
 DEV = _cfg.DEV
 
 
@@ -65,46 +65,18 @@ def main():
     ap.add_argument('--outlier-realign', type=int, default=0, choices=[0, 1])
     # ── 棒 4：patch 尺寸规则（默认 0 = 起点逐位行为）──
     ap.add_argument('--patch-size-rule', type=int, default=0, choices=[0, 1])
-    # ★ 全量跑可选覆盖（默认 None = 沿用原行为，等价性基线不受影响）
-    ap.add_argument('--uid', default=None, help='全量跑：覆盖 uid（GATE 外的 uid 必需）')
-    ap.add_argument('--tif', default=None, help='全量跑：覆盖 Phase1 输入的 tif 路径')
-    ap.add_argument('--raw-px', type=float, default=None)
-    ap.add_argument('--kv', type=float, default=None)
-    ap.add_argument('--cs', type=float, default=None)
-    ap.add_argument('--output-bin', type=int, default=None)
-    ap.add_argument('--patch-group-n', type=int, default=None,
-                    help='每 patch 的帧分组数（默认 4；2 = 时域折半换 SNR）')
     # ── Task16 棒 1：能量核开关（默认 off = 与 v08 起点逐位一致）；棒 3：m4 = 先验锚定精修 ──
     ap.add_argument('--kernel-energy', default='off', choices=['off', 'm4'])
     ap.add_argument('--m4-anchor-mu', type=float, default=None,
                     help='透传 phase2 --m4-anchor-mu（None=用 phase2 默认）')
     args = ap.parse_args()
 
-    # ★ 全量跑：先按 uid / 数据集解析，再逐项覆盖（原 _cfg.get 的既有语义不变）
-    if args.uid:
-        g = _cfg.get_by_ds(args.dataset) if args.dataset in getattr(_cfg, 'DATASETS', {}) \
-            else _cfg.get(args.dataset)
-        g['uid'] = args.uid
-    else:
-        g = _cfg.get(args.dataset)
-    if args.tif:
-        g['tif'] = args.tif
-    if args.raw_px is not None:
-        g['raw_px'] = args.raw_px
-    if args.kv is not None:
-        g['kv'] = args.kv
-    if args.cs is not None:
-        g['cs'] = args.cs
-    if args.output_bin is not None:
-        g['output_bin'] = args.output_bin
+    g = _cfg.get(args.dataset)
+    C = _cfg.COMMON
     ds, uid = g['dataset'], g['uid']
     wd = os.path.join(DEV, 'work', args.tag, f"{ds}_{uid}")
     s1dir = os.path.join(DEV, 'work', 's1')          # S1 与 tag 无关（原位深，可跨轮复用）
     os.makedirs(wd, exist_ok=True); os.makedirs(s1dir, exist_ok=True)
-    C = _cfg.COMMON
-    # group patch override (must sit after the C assignment, else it is wiped)
-    if args.patch_group_n is not None:
-        C = dict(C, patch_group_n=args.patch_group_n)
     s1 = os.path.join(s1dir, f"{ds}_{uid}.npy")
     sps = args.search_pixel_size if args.search_pixel_size is not None else C['search_pixel_size']
 

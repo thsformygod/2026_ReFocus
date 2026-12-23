@@ -1,0 +1,649 @@
+﻿Task74 p23v10_f25_cpuopt source changes (baseline v1.0.0 -> candidate)
+
+diff --git "a/C:\\Users\\Administrator\\Desktop\\\347\273\223\346\236\234\345\210\206\346\236\220_20260929\\Task74_p23v10_f25_CPU_accel\\baseline_f25\\RefineCPU_phase2_run_02_v02_smooth_patch_fast.py" "b/C:\\Users\\Administrator\\Desktop\\\347\273\223\346\236\234\345\210\206\346\236\220_20260929\\Task74_p23v10_f25_CPU_accel\\release_candidate\\p23v10_f25_cpuopt\\RefineCPU_phase2_run_02_v02_smooth_patch_fast.py"
+index b5ae143..fe67a8e 100644
+--- "a/C:\\Users\\Administrator\\Desktop\\\347\273\223\346\236\234\345\210\206\346\236\220_20260929\\Task74_p23v10_f25_CPU_accel\\baseline_f25\\RefineCPU_phase2_run_02_v02_smooth_patch_fast.py"
++++ "b/C:\\Users\\Administrator\\Desktop\\\347\273\223\346\236\234\345\210\206\346\236\220_20260929\\Task74_p23v10_f25_CPU_accel\\release_candidate\\p23v10_f25_cpuopt\\RefineCPU_phase2_run_02_v02_smooth_patch_fast.py"
+@@ -29,7 +29,49 @@
+   `p23_search` / `parabola_scan_opt` 原文一行未改（新机制全部在独立函数里）。
+ ════════════════════════════════════════════════════════════════════
+ """
+-import sys, os, time, json, math, numpy as np
++import sys, os, time, json, math, copy as _copy, numpy as np
++from concurrent.futures import ThreadPoolExecutor
++
++# ═══════════════════════════════════════════════════════════════
++# [Task74] --workers > 1 parallel infrastructure (default 1 = original serial)
++# Ported minimally from Task34/p23v11prod after p23v10_f25 branch split:
++#   * candidate-level thread pool for the 4 independent parabola evaluations
++#     (template, T2-penalized, and f25's M4 anchored scans);
++#   * per-patch spawn process pool (patch searches are independent);
++#   * frame-level fusion via worker contributions, parent adds in frame order.
++# No search state, step schedule, parameter, threshold, or candidate order changes.
++# M4Scorer.stats has mutable call counters, so threaded candidate evaluations use
++# shallow copies with private stats and merge exact integer deltas afterwards.
++# ═══════════════════════════════════════════════════════════════
++_SCAN_EXEC = None
++_P2_POOL_WORKERS = 1
++
++
++def _thread_pool(workers):
++    return ThreadPoolExecutor(max_workers=max(2, min(int(workers), 8)))
++
++
++def _score_one_threadsafe(fs, current):
++    """Return (score, stat_delta); only M4Scorer owns mutable call counters."""
++    st = getattr(fs, 'stats', None)
++    if st is None:
++        return fs.fast_score(current), None
++    clone = _copy.copy(fs)
++    clone.stats = dict(st)
++    score = clone.fast_score(current)
++    delta = (int(clone.stats.get('calls', 0)) - int(st.get('calls', 0)),
++             int(clone.stats.get('bad', 0)) - int(st.get('bad', 0)))
++    return score, delta
++
++
++def _merge_parallel_stats(fs, items):
++    st = getattr(fs, 'stats', None)
++    if st is None:
++        return
++    for _, delta in items:
++        if delta is not None:
++            st['calls'] = st.get('calls', 0) + delta[0]
++            st['bad'] = st.get('bad', 0) + delta[1]
+ 
+ # ═══════════════════════════════════════════════════════════════
+ # smooth shifts — 3-point weighted moving average（模板原样）
+@@ -293,6 +335,143 @@ def _js(v):
+     return v
+ 
+ 
++# ═══════════════════════════════════════════════════════════════
++# [Task74] parallel candidate scans.  Each candidate is computed independently
++# and mapped back in original `da` order; fit/return math below is verbatim
++# equivalent to the untouched serial functions above/below.
++# ═══════════════════════════════════════════════════════════════
++def parabola_scan_opt_p(da, al, xf, sp, k, axis, fs, shifter, pixel_a, oc=None):
++    """Threaded 4-candidate variant of P23_mod.parabola_scan_opt."""
++    ox, oy = sp[k, 0], sp[k, 1]
++    if oc is None:
++        oc = shifter.shift(xf[k], -ox, -oy)
++
++    def _eval(d):
++        if axis == 0:
++            sx = ox + d / pixel_a
++            sy = oy
++        else:
++            sx = ox
++            sy = oy + d / pixel_a
++        shifted = shifter.shift(xf[k], -sx, -sy)
++        current = al - oc + shifted
++        return _score_one_threadsafe(fs, current)
++
++    items = list(_SCAN_EXEC.map(_eval, da))
++    _merge_parallel_stats(fs, items)
++    y = np.array([it[0] for it in items])
++    x = np.array(da, dtype=float)
++    idx = np.argmax(y)
++    if idx == 0:
++        x_fit, y_fit = x[:3], y[:3]
++    elif idx == 3:
++        x_fit, y_fit = x[1:], y[1:]
++    else:
++        x_fit, y_fit = x[idx - 1:idx + 2], y[idx - 1:idx + 2]
++    M = np.vstack([x_fit ** 2, x_fit, np.ones_like(x_fit)]).T
++    a, b, c = np.linalg.lstsq(M, y_fit, rcond=None)[0]
++    if a < 0:
++        vertex_x = -b / (2 * a)
++        if vertex_x < da[0]:
++            vertex_x = da[0]
++        if vertex_x > da[-1]:
++            vertex_x = da[-1]
++        return vertex_x, y[idx], oc
++    return da[idx], y[idx], oc
++
++
++def _tc_parabola_scan_p(da, al, xf, sp, k, axis, fs, shifter, pixel_a, lamS):
++    """Threaded variant of _tc_parabola_scan; each candidate gets its own v."""
++    ox, oy = sp[k, 0], sp[k, 1]
++    oc = shifter.shift(xf[k], -ox, -oy)
++    v = sp[:, axis].astype(np.float64) if lamS > 0.0 else None
++
++    def _eval(d):
++        if axis == 0:
++            sx = ox + d / pixel_a
++            sy = oy
++        else:
++            sx = ox
++            sy = oy + d / pixel_a
++        shifted = shifter.shift(xf[k], -sx, -sy)
++        current = al - oc + shifted
++        sc, delta = _score_one_threadsafe(fs, current)
++        if lamS > 0.0:
++            cand = sx if axis == 0 else sy
++            sc = sc - lamS * _tc_d2_three(v.copy(), k, cand)
++        return sc, delta
++
++    items = list(_SCAN_EXEC.map(_eval, da))
++    _merge_parallel_stats(fs, items)
++    y = np.array([it[0] for it in items])
++    x = np.array(da, dtype=float)
++    idx = np.argmax(y)
++    if idx == 0:
++        x_fit, y_fit = x[:3], y[:3]
++    elif idx == 3:
++        x_fit, y_fit = x[1:], y[1:]
++    else:
++        x_fit, y_fit = x[idx - 1:idx + 2], y[idx - 1:idx + 2]
++    M = np.vstack([x_fit ** 2, x_fit, np.ones_like(x_fit)]).T
++    a, b, c = np.linalg.lstsq(M, y_fit, rcond=None)[0]
++    if a < 0:
++        vertex_x = -b / (2 * a)
++        if vertex_x < da[0]:
++            vertex_x = da[0]
++        if vertex_x > da[-1]:
++            vertex_x = da[-1]
++        return vertex_x, y[idx], oc
++    return da[idx], y[idx], oc
++
++
++def _anchored_parabola_scan_p(da, al, xf, sp, k, axis, fs, shifter, pixel_a,
++                              prior, muS_nF):
++    """Threaded variant of f25's _anchored_parabola_scan (M4 anchor penalty)."""
++    ox, oy = sp[k, 0], sp[k, 1]
++    oc = shifter.shift(xf[k], -ox, -oy)
++
++    def _eval(d):
++        if axis == 0:
++            sx = ox + d / pixel_a
++            sy = oy
++        else:
++            sx = ox
++            sy = oy + d / pixel_a
++        shifted = shifter.shift(xf[k], -sx, -sy)
++        current = al - oc + shifted
++        pen = muS_nF * ((sx - prior[k, 0]) ** 2 + (sy - prior[k, 1]) ** 2)
++        sc, delta = _score_one_threadsafe(fs, current)
++        return sc - pen, delta
++
++    items = list(_SCAN_EXEC.map(_eval, da))
++    _merge_parallel_stats(fs, items)
++    y = np.array([it[0] for it in items])
++    x = np.array(da, dtype=float)
++    idx = np.argmax(y)
++    if idx == 0:
++        x_fit, y_fit = x[:3], y[:3]
++    elif idx == 3:
++        x_fit, y_fit = x[1:], y[1:]
++    else:
++        x_fit, y_fit = x[idx - 1:idx + 2], y[idx - 1:idx + 2]
++    M = np.vstack([x_fit ** 2, x_fit, np.ones_like(x_fit)]).T
++    a, b, c = np.linalg.lstsq(M, y_fit, rcond=None)[0]
++    if a < 0:
++        vertex_x = -b / (2 * a)
++        if vertex_x < da[0]:
++            vertex_x = da[0]
++        if vertex_x > da[-1]:
++            vertex_x = da[-1]
++        return vertex_x, y[idx], oc
++    return da[idx], y[idx], oc
++
++
++def _pick_scan(kernel_fn, parallel_fn, *a, **kw):
++    if _SCAN_EXEC is not None:
++        return parallel_fn(*a, **kw)
++    return kernel_fn(*a, **kw)
++
++
+ # ═══════════════════════════════════════════════════════════════
+ # p23_search（模板逻辑逐行相同，只把 shifter / 评分核参数化）
+ # ═══════════════════════════════════════════════════════════════
+@@ -355,14 +534,16 @@ def p23_search(xf, cxX, cxH, rounds=8, pixel_a=1.040, shifter=None,
+             da = [-cs, -cs / 3, +cs / 3, +cs]
+ 
+             ox, oy = float(sp[k, 0]), float(sp[k, 1])
+-            bdx, _, oc = parabola_scan_opt(da, al, xf, sp, k, 0, fs, shifter, pixel_a)
++            bdx, _, oc = _pick_scan(parabola_scan_opt, parabola_scan_opt_p,
++                                    da, al, xf, sp, k, 0, fs, shifter, pixel_a)
+             nsx = sp[k, 0] + bdx / pixel_a
+             nc = shifter.shift(xf[k], -nsx, -oy)
+             al = al - oc + nc; sp[k, 0] = nsx
+             if abs(bdx) > max_dx: max_dx = abs(bdx)
+ 
+             ox, oy = float(sp[k, 0]), float(sp[k, 1])
+-            bdy, _, oc = parabola_scan_opt(da, al, xf, sp, k, 1, fs, shifter, pixel_a)
++            bdy, _, oc = _pick_scan(parabola_scan_opt, parabola_scan_opt_p,
++                                    da, al, xf, sp, k, 1, fs, shifter, pixel_a)
+             nsy = sp[k, 1] + bdy / pixel_a
+             nc = shifter.shift(xf[k], -ox, -nsy)
+             al = al - oc + nc; sp[k, 1] = nsy
+@@ -647,16 +828,16 @@ def p23_search_anchored(xf, cxX, cxH, rounds=8, pixel_a=1.040, shifter=None,
+             da = [-cs, -cs / 3, +cs / 3, +cs]
+ 
+             ox, oy = float(sp[k, 0]), float(sp[k, 1])
+-            bdx, _, oc = _anchored_parabola_scan(da, al, xf, sp, k, 0, fs, shifter,
+-                                                 pixel_a, prior, muS)
++            bdx, _, oc = _pick_scan(_anchored_parabola_scan, _anchored_parabola_scan_p,
++                                    da, al, xf, sp, k, 0, fs, shifter, pixel_a, prior, muS)
+             nsx = sp[k, 0] + bdx / pixel_a
+             nc = shifter.shift(xf[k], -nsx, -oy)
+             al = al - oc + nc
+             sp[k, 0] = nsx
+ 
+             ox, oy = float(sp[k, 0]), float(sp[k, 1])
+-            bdy, _, oc = _anchored_parabola_scan(da, al, xf, sp, k, 1, fs, shifter,
+-                                                 pixel_a, prior, muS)
++            bdy, _, oc = _pick_scan(_anchored_parabola_scan, _anchored_parabola_scan_p,
++                                    da, al, xf, sp, k, 1, fs, shifter, pixel_a, prior, muS)
+             nsy = sp[k, 1] + bdy / pixel_a
+             nc = shifter.shift(xf[k], -ox, -nsy)
+             al = al - oc + nc
+@@ -817,8 +998,9 @@ def p23_search_seq(xf, cxX, cxH, rounds=8, pixel_a=1.040, shifter=None,
+             oc = shifter.shift(xf[k], -pred[0], -pred[1])
+             al_done += oc
+             for axis in (0, 1):
+-                bd, _, oc = parabola_scan_opt(da1, al_done, xf, sp, k, axis, fs,
+-                                             shifter, pixel_a, oc=oc)
++                bd, _, oc = _pick_scan(parabola_scan_opt, parabola_scan_opt_p,
++                                       da1, al_done, xf, sp, k, axis, fs,
++                                       shifter, pixel_a, oc=oc)
+                 ns = sp[k, axis] + bd / pixel_a
+                 if axis == 0:
+                     nc = shifter.shift(xf[k], -ns, -sp[k, 1])
+@@ -864,14 +1046,16 @@ def p23_search_seq(xf, cxX, cxH, rounds=8, pixel_a=1.040, shifter=None,
+             da = [-cs, -cs / 3, +cs / 3, +cs]
+ 
+             ox, oy = float(sp[k, 0]), float(sp[k, 1])
+-            bdx, _, oc = _tc_parabola_scan(da, al, xf, sp, k, 0, fs, shifter, pixel_a, lamS)
++            bdx, _, oc = _pick_scan(_tc_parabola_scan, _tc_parabola_scan_p,
++                                    da, al, xf, sp, k, 0, fs, shifter, pixel_a, lamS)
+             nsx = sp[k, 0] + bdx / pixel_a
+             nc = shifter.shift(xf[k], -nsx, -oy)
+             al = al - oc + nc; sp[k, 0] = nsx
+             if abs(bdx) > max_dx: max_dx = abs(bdx)
+ 
+             ox, oy = float(sp[k, 0]), float(sp[k, 1])
+-            bdy, _, oc = _tc_parabola_scan(da, al, xf, sp, k, 1, fs, shifter, pixel_a, lamS)
++            bdy, _, oc = _pick_scan(_tc_parabola_scan, _tc_parabola_scan_p,
++                                    da, al, xf, sp, k, 1, fs, shifter, pixel_a, lamS)
+             nsy = sp[k, 1] + bdy / pixel_a
+             nc = shifter.shift(xf[k], -ox, -nsy)
+             al = al - oc + nc; sp[k, 1] = nsy
+@@ -928,6 +1112,87 @@ def fuse_and_average(frames_gc, starts, pat_shifts, centers, psX, psY, xW, cxH,
+     return (output / nF).astype(np.float32)
+ 
+ 
++# ═══════════════════════════════════════════════════════════════
++# [Task74] frame-level threaded fusion: identical contribution math to the
++# original loop; the parent alone performs `output += contrib` in frame order.
++# ═══════════════════════════════════════════════════════════════
++def _fuse_frame_contrib(f, frames_gc, pat_shifts, weight_maps, w_sum,
++                        xx_idx, yy_idx, xW, cxH):
++    sx = np.einsum('i,ijk->jk', pat_shifts[f, :, 0].astype(np.float64), weight_maps)
++    sy = np.einsum('i,ijk->jk', pat_shifts[f, :, 1].astype(np.float64), weight_maps)
++    mx = np.divide(sx, w_sum, out=np.zeros_like(sx), where=w_sum > 0)
++    my = np.divide(sy, w_sum, out=np.zeros_like(sy), where=w_sum > 0)
++    src_x = np.round(xx_idx[None, :] - mx).astype(np.int32)
++    src_y = np.round(yy_idx[:, None] - my).astype(np.int32)
++    src_x = np.clip(src_x, 0, xW - 1); src_y = np.clip(src_y, 0, cxH - 1)
++    return frames_gc[f, src_y, src_x]
++
++
++def fuse_and_average_p(frames_gc, starts, pat_shifts, centers, psX, psY, xW, cxH,
++                       exec_, verbose=False):
++    nF = len(frames_gc); nPatches = len(starts)
++    output = np.zeros((cxH, xW), np.float64)
++    xx = np.arange(xW, dtype=np.float32); yy = np.arange(cxH, dtype=np.float32)[:, None]
++    weight_maps = np.zeros((nPatches, cxH, xW), np.float32)
++    for pi in range(nPatches):
++        cx, cy = centers[pi]
++        dx = (xx - cx) / xW; dy = (yy - cy) / cxH
++        dist = np.sqrt(dx * dx + dy * dy)
++        weight_maps[pi] = np.where(dist < 0.6, np.exp(-100 * dist), 0.0).astype(np.float32)
++    w_sum = weight_maps.sum(axis=0)
++    xx_idx = np.arange(xW, dtype=np.float32); yy_idx = np.arange(cxH, dtype=np.float32)
++    contribs = list(exec_.map(
++        lambda f: _fuse_frame_contrib(f, frames_gc, pat_shifts, weight_maps, w_sum,
++                                      xx_idx, yy_idx, xW, cxH), range(nF)))
++    for f in range(nF):
++        output += contribs[f]
++    return (output / nF).astype(np.float32)
++
++
++# ═══════════════════════════════════════════════════════════════
++# [Task74] per-patch spawn workers.  The child must reproduce the parent's
++# module-level optical parameters and the *current* f25 M4 baseline state
++# (guard-accepted self vs ref, and gamma).  Spawn re-imports modules with
++# defaults, so these are passed explicitly through the pool initializer.
++# ═══════════════════════════════════════════════════════════════
++def _p2_worker_init(cfg):
++    global _SCAN_EXEC, _P2_POOL_WORKERS
++    _SCAN_EXEC = None
++    _P2_POOL_WORKERS = 1
++    P23_mod.KV = float(cfg['kv'])
++    P23_mod.CS_MM = float(cfg['cs_mm'])
++    P23_mod.AMP = float(cfg['amp'])
++    P23_mod.B_FACTOR = float(cfg['bfactor'])
++    M4.BASELINE_MODE = cfg['baseline_mode']
++    M4.SELF_GAMMA = float(cfg['self_gamma'])
++
++
++def _patch_search_task(a):
++    (pi, patch_arr, p_cmpY, p_cmpX, p_rounds, pixel_a, init_step, min_step, verbose,
++     kernel_patch, df_init, beff_cfg, inherit_dfs, use_m4_anchored, m4_anchor_mu,
++     uid) = a
++    shifter = PhaseShifterFast(p_cmpX, p_cmpY)
++    if use_m4_anchored:
++        sp_prior_p, _ = p23_patch_search(
++            patch_arr, p_cmpY, p_cmpX, rounds=p_rounds, pixel_a=pixel_a,
++            shifter=shifter, init_step=init_step, min_step=min_step,
++            verbose=verbose, kernel='template', df_init=df_init,
++            beff_cfg=beff_cfg, tag=f'{uid}:priorP{pi}')
++        sp, kinfo_p = p23_patch_search_anchored(
++            patch_arr, p_cmpY, p_cmpX, rounds=p_rounds, pixel_a=pixel_a,
++            shifter=shifter, init_step=init_step, min_step=min_step,
++            kernel='m4', df_init=df_init, beff_cfg=beff_cfg,
++            inherit_dfs=inherit_dfs, prior=sp_prior_p, mu=m4_anchor_mu,
++            tag=f'{uid}:patch{pi}')
++    else:
++        sp, kinfo_p = p23_patch_search(
++            patch_arr, p_cmpY, p_cmpX, rounds=p_rounds, pixel_a=pixel_a,
++            shifter=shifter, init_step=init_step, min_step=min_step,
++            verbose=verbose, kernel=kernel_patch, df_init=df_init,
++            beff_cfg=beff_cfg, inherit_dfs=inherit_dfs, tag=f'{uid}:patch{pi}')
++    return pi, sp, dict(kinfo_p.get('stats', {})), kinfo_p.get('dfs')
++
++
+ # ═══════════════════════════════════════════════════════════════
+ # Main
+ # ═══════════════════════════════════════════════════════════════
+@@ -996,8 +1261,15 @@ def main():
+                    help='T1 序贯预测初始化（seq=开，治大漂移；indep=独立逐帧=原版行为）')
+     p.add_argument('--tc-lam', type=float, default=TC_LAM_DEFAULT,
+                    help='T2 二阶差分罚强度 λ（0=关；预注册候选 {0.3,1.0,3.0}，默认 1.0）')
++    p.add_argument('--workers', type=int, default=1,
++                   help='[Task74] >1 = candidate threads + per-patch spawn workers + '
++                        'frame-level threaded fusion (bitwise-equivalent); default 1 = original serial')
+     args = p.parse_args()
+ 
++    global _SCAN_EXEC, _P2_POOL_WORKERS
++    if args.workers > 1:
++        _SCAN_EXEC = _thread_pool(args.workers)
++
+     use_m4_anchored = (args.kernel_energy == 'm4')
+ 
+     # 棒 5 PART 2 §6.1：基线模式注入（模块级默认，M4Scorer 构造时读取；ref ⇒ 逐位）
+@@ -1251,34 +1523,63 @@ def main():
+             M4.BASELINE_MODE = args.m4_baseline if args.m4_baseline_level in ('both', 'patch') else 'ref'
+             print(f"[m4-baseline level] global={args.m4_baseline if args.m4_baseline_level in ('both','global') else 'ref'} "
+                   f"patch={M4.BASELINE_MODE} gamma={M4.SELF_GAMMA}", flush=True)
+-    for pi in range(nPatches):
+-        tp = time.time()
+-        if use_m4_anchored:
+-            # 棒 3：先 template patch 搜索生成先验，再 m4 锚定精修（继承全局 df）
+-            sp_prior_p, _ = p23_patch_search(
+-                patches_src[pi], p_cmpY, p_cmpX, rounds=args.p_rounds, pixel_a=xcf_px,
+-                shifter=patch_shifter, init_step=init_step, min_step=min_step,
+-                verbose=args.verbose, kernel='template', df_init=args.df_init,
+-                beff_cfg=beff_cfg, tag=f'{uid}:priorP{pi}')
+-            sp, kinfo_p = p23_patch_search_anchored(
+-                patches_src[pi], p_cmpY, p_cmpX, rounds=args.p_rounds, pixel_a=xcf_px,
+-                shifter=patch_shifter, init_step=init_step, min_step=min_step,
+-                kernel='m4', df_init=args.df_init, beff_cfg=beff_cfg,
+-                inherit_dfs=kinfo_g['dfs'], prior=sp_prior_p, mu=args.m4_anchor_mu,
+-                tag=f'{uid}:patch{pi}')
+-        else:
+-            sp, kinfo_p = p23_patch_search(
+-                patches_src[pi], p_cmpY, p_cmpX, rounds=args.p_rounds, pixel_a=xcf_px,
+-                shifter=patch_shifter, init_step=init_step, min_step=min_step,
+-                verbose=args.verbose, kernel=args.kernel_patch, df_init=args.df_init,
+-                beff_cfg=beff_cfg, inherit_dfs=kinfo_g['dfs'], tag=f'{uid}:patch{pi}')
+-        all_pat_shifts_src[:, pi, :] = sp
+-        if p_dfs is None:
+-            p_dfs = kinfo_p.get('dfs')
+-        for kk in pstats:
+-            pstats[kk] += kinfo_p.get('stats', {}).get(kk, 0)
+-        if pi % 5 == 0 or args.verbose:
+-            print(f" Patch {pi+1}/{nPatches} ({time.time()-tp:.0f}s)", flush=True)
++    if args.workers > 1:
++        # [Task74] patches are independent.  Each spawned worker runs the exact
++        # serial patch routine; optical globals + current M4 baseline mode/gamma
++        # are injected in the initializer (spawn does not inherit module state).
++        import multiprocessing as _mp
++        _P2_POOL_WORKERS = max(2, min(args.workers, nPatches, os.cpu_count() or args.workers))
++        child_cfg = dict(kv=getattr(P23_mod, 'KV', DEFAULT_KV),
++                         cs_mm=getattr(P23_mod, 'CS_MM', DEFAULT_CS_MM),
++                         amp=getattr(P23_mod, 'AMP', DEFAULT_AMP),
++                         bfactor=getattr(P23_mod, 'B_FACTOR', DEFAULT_B_FACTOR),
++                         baseline_mode=getattr(M4, 'BASELINE_MODE', 'ref'),
++                         self_gamma=float(getattr(M4, 'SELF_GAMMA', 1.10)))
++        tasks = [(pi, patches_src[pi], p_cmpY, p_cmpX, args.p_rounds, xcf_px,
++                  init_step, min_step, args.verbose, args.kernel_patch, args.df_init,
++                  beff_cfg, kinfo_g['dfs'], use_m4_anchored, args.m4_anchor_mu, uid)
++                 for pi in range(nPatches)]
++        print(f" [Task74] patch search parallel: pool={_P2_POOL_WORKERS} "
++              f"child_cfg={child_cfg}", flush=True)
++        ctx = _mp.get_context('spawn')
++        with ctx.Pool(processes=_P2_POOL_WORKERS, initializer=_p2_worker_init,
++                      initargs=(child_cfg,)) as pool:
++            results = pool.map(_patch_search_task, tasks)
++        for pi, sp, stats_p, dfs_p in results:
++            all_pat_shifts_src[:, pi, :] = sp
++            if p_dfs is None:
++                p_dfs = dfs_p
++            for kk in pstats:
++                pstats[kk] += stats_p.get(kk, 0)
++    else:
++        for pi in range(nPatches):
++            tp = time.time()
++            if use_m4_anchored:
++                # 棒 3：先 template patch 搜索生成先验，再 m4 锚定精修（继承全局 df）
++                sp_prior_p, _ = p23_patch_search(
++                    patches_src[pi], p_cmpY, p_cmpX, rounds=args.p_rounds, pixel_a=xcf_px,
++                    shifter=patch_shifter, init_step=init_step, min_step=min_step,
++                    verbose=args.verbose, kernel='template', df_init=args.df_init,
++                    beff_cfg=beff_cfg, tag=f'{uid}:priorP{pi}')
++                sp, kinfo_p = p23_patch_search_anchored(
++                    patches_src[pi], p_cmpY, p_cmpX, rounds=args.p_rounds, pixel_a=xcf_px,
++                    shifter=patch_shifter, init_step=init_step, min_step=min_step,
++                    kernel='m4', df_init=args.df_init, beff_cfg=beff_cfg,
++                    inherit_dfs=kinfo_g['dfs'], prior=sp_prior_p, mu=args.m4_anchor_mu,
++                    tag=f'{uid}:patch{pi}')
++            else:
++                sp, kinfo_p = p23_patch_search(
++                    patches_src[pi], p_cmpY, p_cmpX, rounds=args.p_rounds, pixel_a=xcf_px,
++                    shifter=patch_shifter, init_step=init_step, min_step=min_step,
++                    verbose=args.verbose, kernel=args.kernel_patch, df_init=args.df_init,
++                    beff_cfg=beff_cfg, inherit_dfs=kinfo_g['dfs'], tag=f'{uid}:patch{pi}')
++            all_pat_shifts_src[:, pi, :] = sp
++            if p_dfs is None:
++                p_dfs = kinfo_p.get('dfs')
++            for kk in pstats:
++                pstats[kk] += kinfo_p.get('stats', {}).get(kk, 0)
++            if pi % 5 == 0 or args.verbose:
++                print(f" Patch {pi+1}/{nPatches} ({time.time()-tp:.0f}s)", flush=True)
+     print(f" [stage] patch search = {time.time()-t_p:.1f}s", flush=True)
+ 
+     all_pat_shifts = interpolate_shifts(all_pat_shifts_src, args.patch_group_n, nF)
+@@ -1330,7 +1631,11 @@ def main():
+     # ═══ Step 5: 融合 ═══
+     print(f" Fusion...", flush=True)
+     tf = time.time()
+-    aligned = fuse_and_average(gc, starts, all_pat_shifts, centers, psX, psY, xW, cxH, verbose=args.verbose)
++    if args.workers > 1:
++        aligned = fuse_and_average_p(gc, starts, all_pat_shifts, centers, psX, psY,
++                                     xW, cxH, _SCAN_EXEC, verbose=args.verbose)
++    else:
++        aligned = fuse_and_average(gc, starts, all_pat_shifts, centers, psX, psY, xW, cxH, verbose=args.verbose)
+     print(f" Fusion: {aligned.shape} mean={aligned.mean():.4f} ({time.time()-tf:.0f}s)", flush=True)
+     tr.record('fusion', [nF, cxH, xW], list(aligned.shape), pixel_size=xcf_px, note='exponential distance weighted')
+ 
+@@ -1345,6 +1650,7 @@ def main():
+     report = {
+         'stage': 'S2', 'uid': uid, 'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
+         'total_time_s': total_time, 'code': 'phase2_fast_棒4',
++        'workers': int(args.workers),
+         'kernel': {'global': args.kernel_global, 'patch': args.kernel_patch, 'df_init': args.df_init},
+         'global_params': {'raw_pixel_size': raw_px, 'frame_H': H, 'frame_W': W, 'n_frames': nF, 's1_dtype': str(src.dtype)},
+         'stage_params': {'xb': round(xb, 4), 'xcf_pixel_size': round(xcf_px, 4),
+
+diff --git "a/C:\\Users\\Administrator\\Desktop\\\347\273\223\346\236\234\345\210\206\346\236\220_20260929\\Task74_p23v10_f25_CPU_accel\\baseline_f25\\RefineCPU_phase3_run_02_v02_fast.py" "b/C:\\Users\\Administrator\\Desktop\\\347\273\223\346\236\234\345\210\206\346\236\220_20260929\\Task74_p23v10_f25_CPU_accel\\release_candidate\\p23v10_f25_cpuopt\\RefineCPU_phase3_run_02_v02_fast.py"
+index 306d6ba..abecdb2 100644
+--- "a/C:\\Users\\Administrator\\Desktop\\\347\273\223\346\236\234\345\210\206\346\236\220_20260929\\Task74_p23v10_f25_CPU_accel\\baseline_f25\\RefineCPU_phase3_run_02_v02_fast.py"
++++ "b/C:\\Users\\Administrator\\Desktop\\\347\273\223\346\236\234\345\210\206\346\236\220_20260929\\Task74_p23v10_f25_CPU_accel\\release_candidate\\p23v10_f25_cpuopt\\RefineCPU_phase3_run_02_v02_fast.py"
+@@ -360,6 +360,52 @@ def xcf_dims(W, H):
+     return cxH, xW, cxX, xb
+ 
+ 
++# ═══════════════════════════════════════════════════════════════
++# [Task74] --workers > 1: phase3 frame-level spawn pool (CPU only)
++#
++# Ported from the Task34 / p23v11prod frame-worker design, adapted to
++# p23v10_f25's PatchField (including --fuse-r 25).  Frames are independent;
++# each worker computes one complete gather -> rfft2 -> FourierCrop -> ramp
++# chain and returns its cropped spectrum.  The parent consumes imap in frame
++# order and performs the original `sum_freq += cropped` accumulation, so the
++# floating-point addition order is identical to the untouched serial path.
++# Each worker opens S1 read-only through mmap and has its own PatchField /
++# RampCropped.  Child scipy FFT workers are split by the parent's quota to
++# avoid oversubscription; pocketfft's worker count does not alter the result.
++# --workers 1 (default) never enters this branch and is byte-for-byte the
++# original serial path.
++# ═══════════════════════════════════════════════════════════════
++_P3_CTX = {}
++
++
++def _p3_worker_init(cfg):
++    frames = np.load(cfg['s1_path'], mmap_mode='r')
++    pf = PatchField(cfg['W'], cfg['H'], cfg['centers_raw'],
++                    np.zeros(cfg['n_patches'], dtype=bool),
++                    stride=cfg['stride'], fdtype=cfg['fdtype'],
++                    fuse_r=cfg['fuse_r'])
++    ramp = RampCropped(cfg['in_cmpY'], cfg['in_cmpX'], cfg['out_cmpX'], cfg['out_cmpY'])
++    _P3_CTX.clear()
++    _P3_CTX.update(frames=frames, pf=pf, ramp=ramp, cfg=cfg)
++
++
++def _p3_frame_task(frame_idx):
++    c = _P3_CTX
++    cfg = c['cfg']
++    t1 = time.time()
++    corrected = c['pf'].correct(c['frames'][frame_idx], cfg['sp_p_raw'][frame_idx],
++                                block=cfg['block'], interp=cfg['gather_mode'])
++    t_patch = time.time() - t1
++    t2 = time.time()
++    cfft = fft_rfft2(corrected, workers=cfg['fft_w']).astype(np.complex64)
++    t_fft = time.time() - t2
++    t3 = time.time()
++    cropped = fourier_crop(cfft, cfg['in_cmpX'], cfg['in_cmpY'], cfg['out_cmpX'], cfg['out_cmpY'])
++    cropped = c['ramp'].apply(cropped, -cfg['sp_g_raw'][frame_idx, 0], -cfg['sp_g_raw'][frame_idx, 1])
++    t_cr = time.time() - t3
++    return frame_idx, cropped, (t_patch, t_fft, t_cr)
++
++
+ # ═══════════════════════════════════════════════════════════════
+ # Main
+ # ═══════════════════════════════════════════════════════════════
+@@ -377,6 +423,9 @@ def main():
+     p.add_argument('--xb', type=float, default=None)
+     p.add_argument('--fft-workers', type=int, default=-1)
+     p.add_argument('--multi-proc', type=int, default=1)
++    p.add_argument('--workers', type=int, default=1,
++                   help='[Task74] >1 = phase3 frame-level spawn workers (bitwise-equivalent); '
++                        'default 1 = original single-process path')
+     p.add_argument('--stride', type=int, default=16, help='PatchField 粗网格步长 (1=退回模板的全分辨率场)')
+     p.add_argument('--block', type=int, default=512, help='gather 行块高度')
+     p.add_argument('--field-dtype', type=str, default='float32', choices=['float64', 'float32'],
+@@ -458,33 +507,60 @@ def main():
+     if args.check_field:
+         _check_field_against_template(pf, sp_p_raw[0], centers_raw, bad_mask, W, H)
+ 
+-    # ═══ 主循环（串行）═══
++    # ═══ 主循环（workers=1 原串行；workers>1 仅并行执行，主进程按帧序累加）═══
+     sum_freq = np.zeros((out_cmpY, out_cmpX), dtype=np.complex64)
+     step_t = {'patch': [], 'fft': [], 'crop_ramp': []}
+     frame_timing = []
+ 
+-    for frame_idx in range(nF):
+-        tf0 = time.time()
+-        t1 = time.time()
+-        corrected = pf.correct(frames[frame_idx], sp_p_raw[frame_idx], block=args.block,
+-                               interp=args.gather_mode)
+-        step_t['patch'].append(time.time() - t1)
+-
+-        t2 = time.time()
+-        # [改动 3] float32 -> complex64，不做 float64 往返
+-        cfft = fft_rfft2(corrected, workers=args.fft_workers).astype(np.complex64)
+-        step_t['fft'].append(time.time() - t2)
+-
+-        t3 = time.time()
+-        cropped = fourier_crop(cfft, in_cmpX, in_cmpY, out_cmpX, out_cmpY)
+-        # [改动 2] 相位斜坡只在裁剪后的小频谱上做
+-        cropped = ramp.apply(cropped, -sp_g_raw[frame_idx, 0], -sp_g_raw[frame_idx, 1])
+-        sum_freq += cropped
+-        step_t['crop_ramp'].append(time.time() - t3)
+-
+-        elapsed = time.time() - tf0; frame_timing.append(elapsed)
+-        if frame_idx % 10 == 0 or frame_idx == nF - 1:
+-            print(f" Frame {frame_idx+1:3d}/{nF}: {elapsed:.2f}s, ~{elapsed*(nF-1-frame_idx):.0f}s remaining", flush=True)
++    if args.workers > 1:
++        import multiprocessing as _mp
++        pool_cfg = dict(s1_path=args.s1_npy, W=W, H=H,
++                        centers_raw=centers_raw, n_patches=nPatches,
++                        stride=args.stride, fdtype=pf.fdtype, fuse_r=float(args.fuse_r),
++                        sp_p_raw=sp_p_raw, sp_g_raw=sp_g_raw,
++                        gather_mode=args.gather_mode, block=args.block,
++                        in_cmpX=in_cmpX, in_cmpY=in_cmpY,
++                        out_cmpX=out_cmpX, out_cmpY=out_cmpY,
++                        fft_w=max(1, args.fft_workers // args.workers))
++        print(f" [Task74] phase3 parallel: workers={args.workers} "
++              f"(child fft workers={pool_cfg['fft_w']})", flush=True)
++        tpar = time.time()
++        ctx = _mp.get_context('spawn')
++        with ctx.Pool(processes=args.workers, initializer=_p3_worker_init,
++                      initargs=(pool_cfg,)) as pool:
++            for frame_idx, cropped, (tp_, tf_, tcr_) in pool.imap(
++                    _p3_frame_task, range(nF), chunksize=1):
++                ts_ = time.time()
++                sum_freq += cropped
++                step_t['patch'].append(tp_); step_t['fft'].append(tf_)
++                step_t['crop_ramp'].append(tcr_)
++                frame_timing.append(time.time() - tpar)
++                if frame_idx % 10 == 0 or frame_idx == nF - 1:
++                    print(f" Frame {frame_idx+1:3d}/{nF}: {tp_+tf_+tcr_:.2f}s(w) "
++                          f"+{time.time()-ts_:.3f}s(sum)", flush=True)
++    else:
++        for frame_idx in range(nF):
++            tf0 = time.time()
++            t1 = time.time()
++            corrected = pf.correct(frames[frame_idx], sp_p_raw[frame_idx], block=args.block,
++                                   interp=args.gather_mode)
++            step_t['patch'].append(time.time() - t1)
++
++            t2 = time.time()
++            # [改动 3] float32 -> complex64，不做 float64 往返
++            cfft = fft_rfft2(corrected, workers=args.fft_workers).astype(np.complex64)
++            step_t['fft'].append(time.time() - t2)
++
++            t3 = time.time()
++            cropped = fourier_crop(cfft, in_cmpX, in_cmpY, out_cmpX, out_cmpY)
++            # [改动 2] 相位斜坡只在裁剪后的小频谱上做
++            cropped = ramp.apply(cropped, -sp_g_raw[frame_idx, 0], -sp_g_raw[frame_idx, 1])
++            sum_freq += cropped
++            step_t['crop_ramp'].append(time.time() - t3)
++
++            elapsed = time.time() - tf0; frame_timing.append(elapsed)
++            if frame_idx % 10 == 0 or frame_idx == nF - 1:
++                print(f" Frame {frame_idx+1:3d}/{nF}: {elapsed:.2f}s, ~{elapsed*(nF-1-frame_idx):.0f}s remaining", flush=True)
+ 
+     med = {k: float(np.median(v)) for k, v in step_t.items()}
+     print(f" Per-frame median(s): {med}  total/med={np.median(frame_timing):.3f}", flush=True)
+@@ -512,6 +588,7 @@ def main():
+     report = {
+         'stage': 'S4', 'uid': uid, 'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
+         'total_time_s': total_time, 'code': 'phase3_fast_v03_baton01dev01',
++        'workers': int(args.workers),
+         'baton01': {'gather_mode': args.gather_mode, 'neg_clamp': args.neg_clamp},
+         'global_params': {'raw_pixel_size': raw_px, 'frame_H': H, 'frame_W': W, 'n_frames': nF, 's1_dtype': str(frames.dtype)},
+         'stage_params': {'output_bin': args.output_bin, 'xb': round(xb, 4), 'xb_source': xb_source,

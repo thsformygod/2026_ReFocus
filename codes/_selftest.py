@@ -11,7 +11,7 @@
   C. correct_global_from_xf  vs  模板 correct_global（复用 xf 只差常数因子 bin2_H*bin2_W）
   D. PhaseShifterFast.shift  vs  模板 PhaseShifter.shift（外积 vs 网格 cos/sin）
 
-运行：C:/Python311/python.exe _selftest.py   （在 codes/ 目录下）
+运行：C:/Python311/python.exe dev/_selftest.py
 """
 import os, sys, time
 import numpy as np
@@ -21,9 +21,9 @@ TMPL = r"C:\Users\Administrator\Desktop\MotionPS_20260921\data\Template\P23_nbin
 sys.path.insert(0, DEV)
 sys.path.insert(0, TMPL)
 
-import RefineCPU_P23_v8_ablation_SNR_plus_02_v02 as P23   # Template 原件（TMPL 内，只读导入）
-import p23_refine as F3
-import p23_align as F2
+import RefineCPU_P23_v8_ablation_SNR_plus_02_v02 as P23
+import RefineCPU_phase3_run_02_v02_fast as F3
+import RefineCPU_phase2_run_02_v02_smooth_patch_fast as F2
 import RefineCPU_phase2_run_02_v02_smooth_patch as T2   # 模板 Phase2（只读导入）
 
 rng = np.random.default_rng(20260922)

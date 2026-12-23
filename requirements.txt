@@ -1,5 +1,4 @@
-# Versions present in the Python 3.11.9 environment used for offline release checks.
-# Use a Python environment with these CPU-only dependencies.
+# CPU-only runtime dependencies (Python 3.11+; tested with Python 3.11.9).
 numpy==2.4.6
 scipy==1.17.1
 tifffile==2026.3.3

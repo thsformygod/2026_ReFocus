@@ -46,7 +46,7 @@ def main():
         ds, uid = g['dataset'], g['uid']
         cfg = common.SETS[ds]
         wd = os.path.join(_cfg.DEV, 'work', args.tag, f"{ds}_{uid}")
-        mrc = os.path.join(wd, f'{uid}_aligned.mrc')
+        mrc = os.path.join(wd, f'{uid}_S4_output.mrc')
         if not os.path.exists(mrc):
             print(f"[skip] ours 不存在: {mrc}", flush=True); continue
         img, apix = ms.mrc_load(mrc)

@@ -14,7 +14,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _cfg
-import p23_refine as F3
+import RefineCPU_phase3_run_02_v02_fast as F3
 
 
 def timeit(fn, rep):

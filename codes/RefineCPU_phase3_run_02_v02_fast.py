@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-""" Phase 3 fast: 全分辨率重建 —— 数学等价的提速实现
+""" Phase 3 fast: 全分辨率重建 —— 与模板 RefineCPU_phase3_run_02_v02.py 数学等价的提速版
 
-改动一览（全局索引）：
+本文件是「棒 3」复原「棒 2」的 6 处等价提速 + 再做 4 条 §6.1 等价路径的产物。
+所有改动的 before/after 见 out/棒03_diff.md（审计唯一依据）。
+
+改动一览（全局索引，与棒 3 报告一致）：
   [改动 1] mGCorrect3D_lowmem -> PatchField：权重场只依赖几何与位移、与帧无关
            ⇒ 在 stride=16 的粗网格上算（面积 1/256），再把**位移场**线性升采样
   [改动 2] 全局相位斜坡从「全分辨率 rfft2+shift+irfft2」搬到 FourierCrop 之后
@@ -15,28 +18,28 @@
   [改动 10](§6.1-4) 粗网格权重图 (nPatches,yHc,xWc) 帧无关 ⇒ 构造时算一次，
            per-frame 只做 tensordot 加权求和
 
-★ 评分核 fast_score / parabola_scan_opt / 输出网格与体素均未改动。
+★ 评分核 fast_score 一行未改；parabola_scan_opt 一行未改；输出网格/体素未改。
 ★ 单进程：--multi-proc 必须为 1（代码内 assert）。
 
 ═══════════════════════════════════════════════════════════════════════
-输出级选项 —— 在 fast 版基础上只改输出求和级两处：
+Task25 棒 1 输出级修复（dev01）—— 在 fast 版基础上只改输出求和级两处：
 
   [M1] --gather-mode bilinear（默认）：PatchField.correct 的整数 round 最近邻
         重采样 → 分数坐标双线性插值（边缘 clamp，语义与原 clip 一致）。
         --gather-mode int = 原路径，仅供 Bcheck 逐位回归。
-  [M2] --neg-clamp 0（默认）：负值不截 0（带符号输出，中性口径）。
+  [M2] --neg-clamp 0（默认）：负值不截 0（带符号输出，与 mc3/中性臂口径一致）。
         --neg-clamp 1 = 原路径，仅供 Bcheck 逐位回归。
 
-[M3 已删除] --fm-dose/--dose-kv（剂量加权）路径已整体删除（是删除，非默认关闭）；
-本项目全线禁用剂量加权/曝光模型。
+预注册：dev/README_prereg_baton01.md（看到成绩前参数冻结）。
+[M3 已删除 2026-10-01] 依 RELAY.md 裁定节「硬规则增补（老大指令 2026-10-01）」：
+本任务全程禁止剂量权重/曝光模型，原 [M3] --fm-dose/--dose-kv（G&G2015）路径已整体
+删除（是删除，非默认关闭）。删除前门内 8 部全部 fm_dose=0.0（等权）运行，与删除后
+代码等价，逐位一致性证明见 out/baton01/logs/strip_equivalence.log。
 ═══════════════════════════════════════════════════════════════════════
 """
 import sys, os, time, json, numpy as np
 
-# [Task35] GPU 后端设备抽象层。cpu 默认路径不进入其 gpu 分支（零副作用 import）。
-import p23_xp as _XPM
-
-# ── 多线程 FFT 后端 ──
+# ── 多线程 FFT 后端（模板同款）──
 try:
     from scipy.fft import rfft2 as _sp_rfft2, irfft2 as _sp_irfft2
     _HAS_SCIPY_FFT = True
@@ -57,7 +60,7 @@ def fft_irfft2(arr, s, workers=-1):
 
 
 # ═══════════════════════════════════════════════════════════════
-# 变换链记录器
+# 变换链记录器（模板同款）
 # ═══════════════════════════════════════════════════════════════
 class TransformRecorder:
     def __init__(self): self.steps = []
@@ -76,10 +79,10 @@ class TransformRecorder:
 
 
 # ═══════════════════════════════════════════════════════════════
-# 参考实现（保留，供 --check-field 逐位对照与审计）
+# 模板原函数（保留，供 --check-field 逐位对照与审计）
 # ═══════════════════════════════════════════════════════════════
 class Phase3Shifter:
-    """参考实现：预计算 bin0 分辨率频率网格 + 全分辨率相位斜坡。"""
+    """模板原版：预计算 bin0 分辨率频率网格 + 全分辨率相位斜坡。"""
     __slots__ = ['U', 'V', 'W', 'H']
 
     def __init__(self, H, W):
@@ -90,16 +93,14 @@ class Phase3Shifter:
         self.U, self.V = np.meshgrid(u, vf, indexing='ij')  # [cmpX, cmpY]
 
     def shift(self, ff, sx, sy):
-        # [Task35·dtype 纪律] fX float64 计算（1.26 标量-标量语义）；U×fX 显式钉
-        # float32（= 1.26 value-based 隐式行为的显式化，2.x NEP50 下不再漂移）
-        fX = np.float64(sx) * (2.0 * np.pi / self.W); fY = np.float64(sy) * (2.0 * np.pi / self.H)
-        phase = (self.U * np.float32(fX) + self.V * np.float32(fY)).astype(np.float32)
+        fX = sx * (2.0 * np.pi / self.W); fY = sy * (2.0 * np.pi / self.H)
+        phase = (self.U * fX + self.V * fY).astype(np.float32)
         e_phase = np.cos(phase).T + 1j * np.sin(phase).T
         return (ff * e_phase).astype(np.complex64)
 
 
 def mGCorrect3D_lowmem(frame_real, shifts_raw, centers_raw, bad_mask, W, H):
-    """参考实现：每帧在 (H,W) float64 上给 25 个 patch 重算权重场。"""
+    """模板原版：每帧在 (H,W) float64 上给 25 个 patch 重算权重场。"""
     nPatches = shifts_raw.shape[0]
     xx = np.arange(W, dtype=np.float32); yy = np.arange(H, dtype=np.float32)[:, None]
     sx_acc = np.zeros((H, W), dtype=np.float64)
@@ -145,7 +146,7 @@ class RampCropped:
     频率取值必须与 fourier_crop 的取点**逐点对齐**：
       · 保留行 = arange(0,cH) ∪ arange(in_cmpY-cH, in_cmpY)，cH = min(out_cmpY//2, in_cmpY//2)
       · 行的真实频率 = r (r <= in_cmpY//2) 或 r - in_cmpY (r > in_cmpY//2)
-        —— 与 Phase3Shifter 参考实现的 vf 判据 (>) 一致
+        —— 与模板 Phase3Shifter 的 vf 判据 (>) 一致
       · 列 rfft 全为非负频，取 u = 0..out_cmpX-1
     """
     __slots__ = ['W', 'H', 'U', 'V']
@@ -162,13 +163,10 @@ class RampCropped:
 
     def apply(self, cropped, sx, sy):
         """与 Phase3Shifter.shift(ff, sx, sy) 在同一些频点上等价。"""
-        # [Task35·dtype 纪律] fX float64 计算（1.26 标量-标量语义）；U×fX 显式钉
-        # float32（= 1.26 value-based 隐式行为的显式化，两 numpy 版本逐位一致；
-        # 与 p23_xp.RampCroppedGPU.apply 同式镜像）
-        fX = np.float64(sx) * (2.0 * np.pi / self.W); fY = np.float64(sy) * (2.0 * np.pi / self.H)
+        fX = sx * (2.0 * np.pi / self.W); fY = sy * (2.0 * np.pi / self.H)
         # [改动 9] exp(i(U fX + V fY)) = exp(i U fX) · exp(i V fY)（外积）
-        eu = np.exp(1j * (self.U * np.float32(fX))).astype(np.complex64).ravel()      # (out_cmpX,)
-        ev = np.exp(1j * (self.V * np.float32(fY))).astype(np.complex64).ravel()      # (out_cmpY,)
+        eu = np.exp(1j * (self.U * fX)).astype(np.complex64).ravel()      # (out_cmpX,)
+        ev = np.exp(1j * (self.V * fY)).astype(np.complex64).ravel()      # (out_cmpY,)
         e = np.multiply.outer(ev, eu)                                     # (out_cmpY,out_cmpX)
         np.multiply(cropped, e, out=e)
         return e
@@ -178,22 +176,23 @@ class RampCropped:
 # [改动 1+7+8+10] PatchField —— 粗网格权重场 + 位移场线性升采样 + 分块 1D gather
 # ═══════════════════════════════════════════════════════════════
 class PatchField:
-    """mGCorrect3D_lowmem 参考实现的等价提速版。
+    """模板 mGCorrect3D_lowmem 的等价提速版。
 
-    参考实现每帧在 (H,W) float64 上做：
+    模板每帧在 (H,W) float64 上做：
         d2 = ((x-cx)/W)^2 + ((y-cy)/H)^2 ; m = d2<0.36 ; w = m*exp(-100*sqrt(d2))
         shx = Σ w·s / Σ w   (同理 shy)
         src = round(x - shx), round(y - shy) -> 整数重采样
     权重 w 只依赖 (cx,cy) 与坐标 ⇒ **与帧无关**；位移只进 Σw·s 的加权求和。
     ⇒ 在 stride 粗网格上算（面积 1/stride²），再把位移场线性升采样回全分辨率。
-    stride=1 时粗网格节点 = 参考实现的整数像素位置，插值退化为恒等 ⇒ 与参考实现逐位一致（见 _selftest.py）。
+    stride=1 时粗网格节点 = 模板的整数像素位置，插值退化为恒等 ⇒ 与模板逐位一致（见 _selftest.py）。
     """
     __slots__ = ['W', 'H', 'stride', 'fdtype', 'xWc', 'yHc', 'Wmaps', 'Wsum',
                  'i0', 'fx', 'j0', 'fy', 'xx', 'yy']
 
-    def __init__(self, W, H, centers_raw, bad_mask, stride=16, fdtype=np.float64):
+    def __init__(self, W, H, centers_raw, bad_mask, stride=16, fdtype=np.float64, fuse_r=100.0):
         self.W = W; self.H = H; self.stride = int(stride)
         self.fdtype = np.dtype(fdtype)
+        fr = float(fuse_r)
         s = self.stride
         xWc = int(np.ceil(W / s)) + 2; yHc = int(np.ceil(H / s)) + 2
         self.xWc = xWc; self.yHc = yHc
@@ -212,7 +211,7 @@ class PatchField:
             dy = gy_c - cy
             d2 = dx[None, :] ** 2 + dy[:, None] ** 2
             m = d2 < 0.36
-            Wmaps[pi] = np.where(m, np.exp(-100.0 * np.sqrt(d2, out=np.ones_like(d2), where=m)), 0.0)
+            Wmaps[pi] = np.where(m, np.exp(-fr * np.sqrt(d2, out=np.ones_like(d2), where=m)), 0.0)
         self.Wmaps = Wmaps
         self.Wsum = Wmaps.sum(axis=0)
         # 全分辨率 -> 粗网格 的线性插值索引/权重（与棒 2 同名公式）
@@ -245,7 +244,7 @@ class PatchField:
         shy = cb_y[:, self.i0] * (1.0 - self.fx)[None, :] + cb_y[:, self.i0 + 1] * self.fx[None, :]
         return shx, shy
 
-    # ── 主路径：重采样（int = 参考实现整数 round；bilinear = 分数坐标双线性）──
+    # ── 主路径：重采样（int = 模板整数 round；bilinear = 分数坐标双线性）──
     def correct(self, frame, shifts_raw, block=512, check=False, interp='bilinear'):
         H, W = self.H, self.W
         a, b = self.field(shifts_raw)
@@ -313,7 +312,7 @@ class PatchField:
 
 
 def write_mrc(data, path, pixel_size=1.0):
-    """MRC 2000 header —— 与 Phase 3 参考实现的 write_mrc 逐字节同构。"""
+    """MRC 2000 header —— 与模板 RefineCPU_phase3_run_02_v02.py 的 write_mrc 逐字节同构。"""
     import struct
     ny, nx = data.shape
     nz = 1; mode = 2
@@ -351,72 +350,6 @@ def write_mrc(data, path, pixel_size=1.0):
         f.write(hdr); f.write(data.astype(np.float32).tobytes())
 
 
-def _write_mrc3(data, path, pixel_size=1.0):
-    """[Task36] 3D 栈 MRC —— 头字段与 write_mrc 同构（nz=切片数；mode=2 float32；
-    cella/像素尺寸与主输出一致；dmin/dmax/dmean 覆盖全部切片）。"""
-    import struct
-    nz, ny, nx = data.shape
-    mode = 2
-    cell_a = pixel_size * nx; cell_b = pixel_size * ny; cell_c = pixel_size
-    dmin, dmax, dmean = float(data.min()), float(data.max()), float(data.mean())
-    hdr = bytearray(1024)
-    struct.pack_into('<i', hdr, 0, nx)
-    struct.pack_into('<i', hdr, 4, ny)
-    struct.pack_into('<i', hdr, 8, nz)
-    struct.pack_into('<i', hdr, 12, mode)
-    struct.pack_into('<i', hdr, 28, nx)
-    struct.pack_into('<i', hdr, 32, ny)
-    struct.pack_into('<i', hdr, 36, nz)
-    struct.pack_into('<f', hdr, 40, cell_a)
-    struct.pack_into('<f', hdr, 44, cell_b)
-    struct.pack_into('<f', hdr, 48, cell_c)
-    struct.pack_into('<f', hdr, 52, 90.0)
-    struct.pack_into('<f', hdr, 56, 90.0)
-    struct.pack_into('<f', hdr, 60, 90.0)
-    struct.pack_into('<i', hdr, 64, 1)
-    struct.pack_into('<i', hdr, 68, 2)
-    struct.pack_into('<i', hdr, 72, 3)
-    struct.pack_into('<f', hdr, 76, dmin)
-    struct.pack_into('<f', hdr, 80, dmax)
-    struct.pack_into('<f', hdr, 84, dmean)
-    struct.pack_into('<f', hdr, 96, pixel_size)
-    struct.pack_into('<f', hdr, 100, pixel_size)
-    struct.pack_into('<f', hdr, 104, pixel_size)
-    with open(path, 'wb') as f:
-        f.write(hdr); f.write(data.astype(np.float32).tobytes())
-
-
-# ═══════════════════════════════════════════════════════════════
-# [Task36] --out-stack N：对齐帧栈输出（每 N 帧求和为一个 mrc；N=0 关 = 逐位不变）
-#   语义（写明）：栈片 = N 个「对齐后帧」在输出网格（bin 后 outH×outW）上的求和；
-#   单帧对齐帧 = 该帧 gather→rfft2→FourierCrop→相位斜坡后的频谱经 irfft2 的实部
-#   （与主输出同一条频域链）。求和在频域按帧序累加（与主输出 sum_freq 同序），
-#   irfft2 线性 ⇒ 栈片 = irfft2(ΣN 帧 cropped / norm)，数学与逐帧求和一致。
-#   切片收尾与主输出同构：[:, :outW] -> flip（[M2] neg_clamp=1 时同样截 0）。
-#   自洽性质：--out-stack N=nF 时栈片 0 与主输出 aligned.mrc 逐位一致（_m1_matrix 验证）。
-#   GPU 路径：累加与 irfft2 驻卡（_XPM.fft_irfft2_batch，已镜像自测覆盖），收尾回 host。
-# ═══════════════════════════════════════════════════════════════
-def _stack_finish(img_real, out_cmpX, outW, neg_clamp):
-    """栈片收尾（host）：[:, :outW] -> flip -> 可选 neg_clamp（与主输出同构）。"""
-    img = img_real[:, :outW][::-1]
-    if neg_clamp:
-        img[img < 0] = 0
-    return img
-
-
-def _stack_flush(stack_freq, stack_arr, si, norm_factor, out_cmpY, out_cmpX, outW,
-                 neg_clamp, device, fft_workers=-1):
-    """栈片落定：acc/norm -> irfft2 -> 收尾，写入 stack_arr[si]（cpu/gpu 双路径）。"""
-    if device == 'gpu':
-        inv = _XPM.fft_irfft2_batch(stack_freq / norm_factor,
-                                    s=(out_cmpY, (out_cmpX - 1) * 2))
-        img = _XPM.asnumpy(inv.real.astype(np.float32))
-    else:
-        img = fft_irfft2(stack_freq / norm_factor, s=(out_cmpY, (out_cmpX - 1) * 2),
-                         workers=fft_workers).real.astype(np.float32)
-    stack_arr[si] = _stack_finish(img, out_cmpX, outW, neg_clamp)
-
-
 def xcf_dims(W, H):
     fB = min(W / 2048., H / 2048.)
     if fB < 1: fB = 1.0
@@ -428,35 +361,35 @@ def xcf_dims(W, H):
 
 
 # ═══════════════════════════════════════════════════════════════
-# [Task34] --workers > 1：phase3 帧级多进程（spawn）
+# [Task74] --workers > 1: phase3 frame-level spawn pool (CPU only)
 #
-# 设计（等价性依据）：
-#   · 帧间无依赖 —— 每帧的 correct->fft->crop->ramp 只依赖该帧数据与其位移，
-#     sum_freq 的累加才是共享状态。并行任务 = 单帧全链，返回裁剪后频谱。
-#   · 主进程按帧序（imap 有序）逐帧 `sum_freq += cropped`，加法顺序与串行
-#     基线完全一致 ⇒ 输出与 --workers 1 **逐位一致**（md5 相同，见 _b5_matrix）。
-#   · 子进程经 spawn 启动，S1 以 mmap_mode='r' 只读打开（OS 页缓存共享，
-#     不复制）；PatchField/RampCropped 每子进程重建一次（权重场帧无关，构造廉价）。
-#   · 子进程 FFT workers = max(1, --fft-workers // workers)，抑制超订；
-#     scipy pocketfft 的 workers 数只切分变换批、不改单个变换的浮点序列
-#     ⇒ 不影响逐位结果（_b5_matrix 冒烟实测核验）。
+# Ported from the Task34 / p23v11prod frame-worker design, adapted to
+# p23v10_f25's PatchField (including --fuse-r 25).  Frames are independent;
+# each worker computes one complete gather -> rfft2 -> FourierCrop -> ramp
+# chain and returns its cropped spectrum.  The parent consumes imap in frame
+# order and performs the original `sum_freq += cropped` accumulation, so the
+# floating-point addition order is identical to the untouched serial path.
+# Each worker opens S1 read-only through mmap and has its own PatchField /
+# RampCropped.  Child scipy FFT workers are split by the parent's quota to
+# avoid oversubscription; pocketfft's worker count does not alter the result.
+# --workers 1 (default) never enters this branch and is byte-for-byte the
+# original serial path.
 # ═══════════════════════════════════════════════════════════════
 _P3_CTX = {}
 
 
 def _p3_worker_init(cfg):
-    """spawn 子进程初始化：重开 S1 mmap（只读）+ 重建 PatchField/RampCropped。"""
     frames = np.load(cfg['s1_path'], mmap_mode='r')
     pf = PatchField(cfg['W'], cfg['H'], cfg['centers_raw'],
                     np.zeros(cfg['n_patches'], dtype=bool),
-                    stride=cfg['stride'], fdtype=cfg['fdtype'])
+                    stride=cfg['stride'], fdtype=cfg['fdtype'],
+                    fuse_r=cfg['fuse_r'])
     ramp = RampCropped(cfg['in_cmpY'], cfg['in_cmpX'], cfg['out_cmpX'], cfg['out_cmpY'])
     _P3_CTX.clear()
     _P3_CTX.update(frames=frames, pf=pf, ramp=ramp, cfg=cfg)
 
 
 def _p3_frame_task(frame_idx):
-    """单帧全链：gather -> rfft2 -> fourier_crop -> 相位斜坡。返回 (idx, 频谱, 分步计时)。"""
     c = _P3_CTX
     cfg = c['cfg']
     t1 = time.time()
@@ -491,29 +424,22 @@ def main():
     p.add_argument('--fft-workers', type=int, default=-1)
     p.add_argument('--multi-proc', type=int, default=1)
     p.add_argument('--workers', type=int, default=1,
-                   help='[Task34] >1 = phase3 帧级多进程（spawn；主进程按帧序累加，'
-                        '输出与单进程逐位一致）。默认 1 = 原串行路径（逐位基线）')
-    p.add_argument('--stride', type=int, default=16, help='PatchField 粗网格步长 (1=退回全分辨率位移场)')
+                   help='[Task74] >1 = phase3 frame-level spawn workers (bitwise-equivalent); '
+                        'default 1 = original single-process path')
+    p.add_argument('--stride', type=int, default=16, help='PatchField 粗网格步长 (1=退回模板的全分辨率场)')
     p.add_argument('--block', type=int, default=512, help='gather 行块高度')
     p.add_argument('--field-dtype', type=str, default='float32', choices=['float64', 'float32'],
                    help='位移场/索引数学的 dtype（棒 2 口径 = float32，见棒03_diff §0）')
-    p.add_argument('--check-field', type=int, default=0, help='1=与全分辨率参考场逐点对照并打印误差')
+    p.add_argument('--check-field', type=int, default=0, help='1=与模板全分辨率位移场逐点对照并打印误差')
     p.add_argument('--no-intermediates', action='store_true')
-    # ── [M1/M2] 输出级选项 ──
+    # Task69 R0 diagnostic only: Gaussian fusion exponent (default 100 = p23v10 production)
+    p.add_argument('--fuse-r', type=float, default=100.0,
+                   help='PatchField fusion weight exp(-fuse_r * normalized distance); 100=production')
+    # ── [M1/M2] 棒 1 输出级修复（预注册：dev/README_prereg_baton01.md）──
     p.add_argument('--gather-mode', choices=['int', 'bilinear'], default='bilinear',
                    help='[M1] int=原版整数 round（仅供 Bcheck 回归）；bilinear=分数坐标双线性（默认）')
     p.add_argument('--neg-clamp', type=int, choices=[0, 1], default=0,
-                   help='[M2] 1=负值截 0（原版，仅供 Bcheck 回归）；0=保留负值（默认，带符号口径）')
-    # ── [Task35] GPU 后端开关（默认 cpu = Task34 路径逐位不变）──
-    p.add_argument('--device', default='cpu', choices=['cpu', 'gpu'],
-                   help='[Task35] 执行设备：gpu = CuPy 后端（逐帧 gather→rfft2→FourierCrop→'
-                        'ramp 上卡，sum_freq 按帧序累加；--workers = 帧上卡批大小）；'
-                        'cpu = 默认路径（逐位基线）')
-    # ── [Task36] OutStack（对标 mc3 -OutStack 1 binZ；默认 0 = 关 = 逐位不变）──
-    p.add_argument('--out-stack', type=int, default=0,
-                   help='[Task36] 对齐帧栈输出：每 N 帧求和为 <uid>_stack.mrc 的一个切片'
-                        '（输出网格/dtype/头与主输出一致；neg_clamp=1 时切片同样截 0）。'
-                        '0 = 关（默认，逐位不变）')
+                   help='[M2] 1=负值截 0（原版，仅供 Bcheck 回归）；0=保留负值（默认，mc3 口径）')
     args = p.parse_args()
 
     assert args.multi_proc == 1, '本版本单进程；禁止 --multi-proc >1（R2 硬约束）'
@@ -572,7 +498,8 @@ def main():
     # ═══ 预计算 PatchField / RampCropped ═══
     tp = time.time()
     pf = PatchField(W, H, centers_raw, bad_mask, stride=args.stride,
-                    fdtype=(np.float64 if args.field_dtype == 'float64' else np.float32))
+                    fdtype=(np.float64 if args.field_dtype == 'float64' else np.float32),
+                    fuse_r=args.fuse_r)
     ramp = RampCropped(in_cmpY, in_cmpX, out_cmpX, out_cmpY)
     print(f" PatchField ready: (yHc,xWc)=({pf.yHc},{pf.xWc}) stride={pf.stride} fdtype={pf.fdtype.name} "
           f"Wmap={pf.Wmaps.nbytes/1e6:.1f}MB  {time.time()-tp:.1f}s", flush=True)
@@ -580,93 +507,22 @@ def main():
     if args.check_field:
         _check_field_against_template(pf, sp_p_raw[0], centers_raw, bad_mask, W, H)
 
-    # ═══ 主循环（分支优先级 [Task35·棒2 返工]：device=gpu → workers>1(CPU spawn)
-    #     → 串行。gpu 分支逐帧 gather→FFT→crop→ramp 上卡，sum_freq 按帧序累加；
-    #     cpu 路径两分支行为与 Task34 逐位不变）═══
-    if args.device == 'gpu':
-        _XPM.set_device('gpu')
-    xp_gpu = _XPM.get_xp() if args.device == 'gpu' else None
-    sum_freq = ((xp_gpu.zeros((out_cmpY, out_cmpX), dtype=np.complex64)
-                 if args.device == 'gpu' else
-                 np.zeros((out_cmpY, out_cmpX), dtype=np.complex64)))
-    # ═══ [Task36] --out-stack N（N=0 关 = 逐位不变；语义见 _stack_flush 上方注释）═══
-    if args.out_stack < 0:
-        raise SystemExit('[p23_refine] --out-stack 必须 >= 0')
-    stack_n = int(args.out_stack)
-    stack_arr = None
-    if stack_n > 0:
-        n_slices = (nF + stack_n - 1) // stack_n
-        stack_arr = np.empty((n_slices, outH, outW), np.float32)
-        stack_freq = ((xp_gpu.zeros((out_cmpY, out_cmpX), dtype=np.complex64)
-                       if args.device == 'gpu' else
-                       np.zeros((out_cmpY, out_cmpX), dtype=np.complex64)))
-        stack_cnt = 0; stack_si = 0
-        print(f" [Task36] out-stack: N={stack_n} -> {n_slices} slices "
-              f"({outH}x{outW} float32)", flush=True)
+    # ═══ 主循环（workers=1 原串行；workers>1 仅并行执行，主进程按帧序累加）═══
+    sum_freq = np.zeros((out_cmpY, out_cmpX), dtype=np.complex64)
     step_t = {'patch': [], 'fft': [], 'crop_ramp': []}
     frame_timing = []
 
-    # [Task35·棒2 返工] device=gpu 分支必须最优先：--workers 在 gpu 语义 =
-    # GPU 帧批大小（on-card batching），禁止进入 CPU spawn 多进程池
-    #（集群实测：8 个 spawn 子进程在同卡各建 CUDA 上下文互相拖死；且 spawn 子进程
-    # 返回 numpy cropped 会与驻留显存的 sum_freq 设备不匹配 → TypeError）。
-    # gpu 分支内数据链全程驻留 xp：frames_d/corrected/cfft/cropped 均 cupy 数组，
-    # sum_freq(cupy) += cropped(cupy) 设备一致；仅小量经 asnumpy 回 host。
-    if args.device == 'gpu':
-        # [Task35] GPU 主循环：预计算件上卡一次；逐帧 gather→rfft2→crop→ramp
-        # 在卡上流水（帧临时即用即弃，cupy 内存池复用）；sum_freq 按帧序累加
-        # （与 CPU 版相同的加法顺序，数学不变）。--workers = 帧上卡批大小：
-        # 每批先把帧数据 H2D 预传，与上一批的计算重叠；默认 1 = 逐帧上卡。
-        pfG = _XPM.PatchFieldGPU(pf)
-        rampG = _XPM.RampCroppedGPU(ramp)
-        nb = max(1, args.workers)
-        print(f" [Task35] phase3 gpu: batch={nb} stride={args.stride} "
-              f"gather={args.gather_mode}", flush=True)
-        for b0 in range(0, nF, nb):
-            b1 = min(nF, b0 + nb)
-            frames_d = [xp_gpu.asarray(np.asarray(frames[i]))
-                        for i in range(b0, b1)]
-            for j, frame_idx in enumerate(range(b0, b1)):
-                tf0 = time.time()
-                t1 = time.time()
-                corrected = pfG.correct(frames_d[j], sp_p_raw[frame_idx],
-                                        interp=args.gather_mode)
-                step_t['patch'].append(time.time() - t1)
-
-                t2 = time.time()
-                cfft = _XPM.fft_rfft2_batch(corrected).astype(np.complex64)
-                step_t['fft'].append(time.time() - t2)
-
-                t3 = time.time()
-                cropped = _XPM.fourier_crop_dev(cfft, in_cmpX, in_cmpY, out_cmpX, out_cmpY)
-                cropped = rampG.apply(cropped, -sp_g_raw[frame_idx, 0], -sp_g_raw[frame_idx, 1])
-                sum_freq += cropped
-                if stack_n > 0:   # [Task36] 频域按帧序累加（与 sum_freq 同序），驻卡
-                    stack_freq += cropped
-                    stack_cnt += 1
-                    if stack_cnt == stack_n or frame_idx == nF - 1:
-                        _stack_flush(stack_freq, stack_arr, stack_si, norm_factor,
-                                     out_cmpY, out_cmpX, outW, args.neg_clamp,
-                                     args.device)
-                        stack_si += 1; stack_cnt = 0; stack_freq.fill(0)
-                step_t['crop_ramp'].append(time.time() - t3)
-
-                elapsed = time.time() - tf0; frame_timing.append(elapsed)
-                if frame_idx % 10 == 0 or frame_idx == nF - 1:
-                    print(f" Frame {frame_idx+1:3d}/{nF}: {elapsed:.2f}s, ~{elapsed*(nF-1-frame_idx):.0f}s remaining", flush=True)
-            _XPM.free_mempool()
-    elif args.workers > 1:   # [Task35·棒2 返工] 仅 --device cpu 可达（gpu 已被上方分支拦截）；Task34 CPU 帧级多进程路径，行为逐位不变
+    if args.workers > 1:
         import multiprocessing as _mp
         pool_cfg = dict(s1_path=args.s1_npy, W=W, H=H,
                         centers_raw=centers_raw, n_patches=nPatches,
-                        stride=args.stride,
-                        fdtype=(np.float64 if args.field_dtype == 'float64' else np.float32),
+                        stride=args.stride, fdtype=pf.fdtype, fuse_r=float(args.fuse_r),
                         sp_p_raw=sp_p_raw, sp_g_raw=sp_g_raw,
                         gather_mode=args.gather_mode, block=args.block,
                         in_cmpX=in_cmpX, in_cmpY=in_cmpY,
                         out_cmpX=out_cmpX, out_cmpY=out_cmpY,
                         fft_w=max(1, args.fft_workers // args.workers))
-        print(f" [Task34] phase3 parallel: workers={args.workers} "
+        print(f" [Task74] phase3 parallel: workers={args.workers} "
               f"(child fft workers={pool_cfg['fft_w']})", flush=True)
         tpar = time.time()
         ctx = _mp.get_context('spawn')
@@ -676,14 +532,6 @@ def main():
                     _p3_frame_task, range(nF), chunksize=1):
                 ts_ = time.time()
                 sum_freq += cropped
-                if stack_n > 0:   # [Task36] imap 有序 ⇒ 累加顺序与串行一致
-                    stack_freq += cropped
-                    stack_cnt += 1
-                    if stack_cnt == stack_n or frame_idx == nF - 1:
-                        _stack_flush(stack_freq, stack_arr, stack_si, norm_factor,
-                                     out_cmpY, out_cmpX, outW, args.neg_clamp,
-                                     args.device, fft_workers=max(1, args.fft_workers))
-                        stack_si += 1; stack_cnt = 0; stack_freq.fill(0)
                 step_t['patch'].append(tp_); step_t['fft'].append(tf_)
                 step_t['crop_ramp'].append(tcr_)
                 frame_timing.append(time.time() - tpar)
@@ -708,14 +556,6 @@ def main():
             # [改动 2] 相位斜坡只在裁剪后的小频谱上做
             cropped = ramp.apply(cropped, -sp_g_raw[frame_idx, 0], -sp_g_raw[frame_idx, 1])
             sum_freq += cropped
-            if stack_n > 0:   # [Task36] 频域按帧序累加（与 sum_freq 同序）
-                stack_freq += cropped
-                stack_cnt += 1
-                if stack_cnt == stack_n or frame_idx == nF - 1:
-                    _stack_flush(stack_freq, stack_arr, stack_si, norm_factor,
-                                 out_cmpY, out_cmpX, outW, args.neg_clamp,
-                                 args.device, fft_workers=args.fft_workers)
-                    stack_si += 1; stack_cnt = 0; stack_freq.fill(0)
             step_t['crop_ramp'].append(time.time() - t3)
 
             elapsed = time.time() - tf0; frame_timing.append(elapsed)
@@ -727,13 +567,7 @@ def main():
 
     # ── 归一 ──
     sum_freq /= norm_factor
-    if args.device == 'gpu':
-        # [Task35] 小谱 irfft2 在卡上做，结果转回 host（后续输出数学与原版逐行同构）
-        _inv = _XPM.fft_irfft2_batch(sum_freq, s=(out_cmpY, (out_cmpX - 1) * 2))
-        output = _XPM.asnumpy(_inv.real.astype(np.float32))
-        _XPM.free_mempool()
-    else:
-        output = fft_irfft2(sum_freq, s=(out_cmpY, (out_cmpX - 1) * 2), workers=args.fft_workers).real.astype(np.float32)
+    output = fft_irfft2(sum_freq, s=(out_cmpY, (out_cmpX - 1) * 2), workers=args.fft_workers).real.astype(np.float32)
     output = output[:, :outW]
     output_flipped = output[::-1]
     if args.neg_clamp:
@@ -744,26 +578,18 @@ def main():
           f"range=[{output_stats['min']:.4f},{output_stats['max']:.4f}]", flush=True)
 
     if not args.no_intermediates:
-        np.save(os.path.join(out_dir, f'{uid}_aligned.npy'), output_flipped)
-    mrc_path = os.path.join(out_dir, f'{uid}_aligned.mrc')
+        np.save(os.path.join(out_dir, f'{uid}_S4_output.npy'), output_flipped)
+    mrc_path = os.path.join(out_dir, f'{uid}_S4_output.mrc')
     write_mrc(output_flipped, mrc_path, pixel_size=out_px)
     mrc_size_mb = os.path.getsize(mrc_path) / 1e6
     print(f" Saved: {mrc_path} ({mrc_size_mb:.0f}MB)", flush=True)
-    if stack_n > 0:   # [Task36] 栈 mrc（输出网格/dtype/头与主输出一致）
-        stack_path = os.path.join(out_dir, f'{uid}_stack.mrc')
-        _write_mrc3(stack_arr, stack_path, pixel_size=out_px)
-        print(f" Saved: {stack_path} ({stack_arr.shape[0]} slices, N={stack_n}, "
-              f"{os.path.getsize(stack_path)/1e6:.1f}MB)", flush=True)
 
     total_time = round(time.time() - t0, 1)
     report = {
         'stage': 'S4', 'uid': uid, 'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
         'total_time_s': total_time, 'code': 'phase3_fast_v03_baton01dev01',
         'workers': int(args.workers),
-        **({'device': args.device} if args.device == 'gpu' else {}),
         'baton01': {'gather_mode': args.gather_mode, 'neg_clamp': args.neg_clamp},
-        'out_stack': int(args.out_stack),          # [Task36] OutStack（0=关）
-        'trajectory_note': 'trajectory/aln 由 phase2 落盘（sp_global 定稿）',
         'global_params': {'raw_pixel_size': raw_px, 'frame_H': H, 'frame_W': W, 'n_frames': nF, 's1_dtype': str(frames.dtype)},
         'stage_params': {'output_bin': args.output_bin, 'xb': round(xb, 4), 'xb_source': xb_source,
                          'xcf_pixel_size': round(xcf_px, 4), 'output_pixel_size': out_px,
@@ -787,7 +613,7 @@ def main():
 
 
 def _check_field_against_template(pf, shifts_raw, centers_raw, bad_mask, W, H):
-    """把粗网格升采样位移场与全分辨率参考 float64 场逐点比，并统计取整后索引不一致率。
+    """把粗网格升采样位移场与模板全分辨率 float64 场逐点比，并统计取整后索引不一致率。
 
     注意：stride=1 时本函数应给出 max|Δsh| ~ 1e-12（等价性证据）。
     """
